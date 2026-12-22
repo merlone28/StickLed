@@ -6,8 +6,18 @@ Android app for the AYN Odin 2 family: the joystick LEDs follow the colours of t
 [StickLed.apk](https://github.com/merlone28/StickLed/releases/latest/download/StickLed.apk) (all versions: [Releases](https://github.com/merlone28/StickLed/releases))
 
 1. Download the APK on the console and install it (allow installs from unknown sources if asked).
-2. Open StickLed, press **Start** and accept the screen recording prompt.
-3. Start a game: the LEDs follow the screen. If left and right are swapped, turn on "Inverti sinistra/destra".
+2. Open StickLed, press **Avvia** and allow full-screen capture.
+3. Start a game. The LEDs follow the colours on screen until you press **Ferma** or end the capture in Android.
+
+## Controls
+
+- **Luminosità stick sinistro / destro** sets each stick to 0–100% of the brightness selected in the console settings. Use 0% to turn one stick's LEDs off during sync.
+- **Saturazione** ranges from 0% (grayscale) through 100% (original saturation) to 250%. The default is 200%, matching previous versions.
+- **Stesso colore sui due stick** averages the two screen halves into one colour. Each stick still has its own brightness.
+- **Inverti sinistra/destra** swaps which screen half drives each stick in split mode.
+- **Ripristina impostazioni** restores the app defaults.
+
+Controls are saved and take effect during an active sync. Stopping sync restores the console's LED settings.
 
 ## How it works
 - Captures the screen at 96 px wide with MediaProjection and averages the left and right halves.

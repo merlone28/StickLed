@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -19,6 +20,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Parcel
+import android.os.SystemClock
 import android.provider.Settings
 import android.widget.Toast
 import java.io.FileOutputStream
@@ -40,10 +42,14 @@ class SyncService : Service() {
         }.getOrNull()
     }
     private var level = 1f
-    private var lastLeft = -1
-    private var lastRight = -1
-    private var swap = false
-    private var lastWrite = 0L
+    private val prefs by lazy { SyncOptions.preferences(this) }
+    private lateinit var options: SyncOptions
+    private var optionsListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
+    private var lastLeft: Int? = null
+    private var lastRight: Int? = null
+    private var lastFrame = 0L
+    private var sampledLeft: Int? = null
+    private var sampledRight: Int? = null
     private var left = 0
     private var right = 0
 
@@ -58,10 +64,11 @@ class SyncService : Service() {
         }
         startForeground(1, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         running = true
-        swap = intent.getBooleanExtra(EXTRA_SWAP, false)
+        options = SyncOptions.read(prefs)
 
         // Same brightness the user chose in the Odin settings (0..1).
-        level = Settings.System.getString(contentResolver, KEY_LEVEL)?.toFloatOrNull()?.coerceIn(0f, 1f) ?: 1f
+        level = Settings.System.getString(contentResolver, KEY_LEVEL)?.toFloatOrNull()
+            ?.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 1f
         // The right stick is optional: some consoles (Retroid Pocket Mini) only have the left LED.
         write(RIGHT, "enable", "1")
         if (!write(LEFT, "enable", "1")) {
@@ -92,15 +99,21 @@ class SyncService : Service() {
             "stickled", w, h, dm.densityDpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             r.surface, null, handler,
         )
+        optionsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+            handler.post { updateOptions() }
+        }.also(prefs::registerOnSharedPreferenceChangeListener)
         r.setOnImageAvailableListener({ onFrame(it) }, handler)
         return START_NOT_STICKY
     }
 
+    @Synchronized
     private fun onFrame(r: ImageReader) {
+        if (reader !== r) return
         val img = r.acquireLatestImage() ?: return
         try {
-            val now = System.currentTimeMillis()
-            if (now - lastWrite < FRAME_MS) return
+            val now = SystemClock.uptimeMillis()
+            if (now - lastFrame < FRAME_MS) return
+            lastFrame = now
             val plane = img.planes[0]
             val buf = plane.buffer
             val w = img.width
@@ -124,26 +137,78 @@ class SyncService : Service() {
                     sum[o + 3] += wt
                 }
             }
+            val leftSample = sampleColor(sum, 0)
+            val rightSample = sampleColor(sum, 4)
+            sampledLeft = leftSample
+            sampledRight = rightSample
             // Smooth (EMA) so the LEDs do not flicker between frames.
-            left = smooth(left, boost(sum[0] / sum[3], sum[1] / sum[3], sum[2] / sum[3]))
-            right = smooth(right, boost(sum[4] / sum[7], sum[5] / sum[7], sum[6] / sum[7]))
-            val (a, b) = if (swap) right to left else left to right
-            if (a == lastLeft && b == lastRight) return
-            lastLeft = a
-            lastRight = b
-            lastWrite = now
-            setColor(LEFT, a)
-            setColor(RIGHT, b)
+            left = smooth(left, boost(leftSample))
+            right = smooth(right, boost(rightSample))
+            render()
         } finally {
             img.close()
         }
     }
 
-    /** The LED driver takes "mode-R:G:B" (mode 1 = static), scaled by the brightness level. */
+    private fun sampleColor(sum: LongArray, offset: Int): Int {
+        val weight = sum[offset + 3]
+        return Color.rgb(
+            (sum[offset] / weight).toInt(),
+            (sum[offset + 1] / weight).toInt(),
+            (sum[offset + 2] / weight).toInt(),
+        )
+    }
+
+    @Synchronized
+    private fun updateOptions() {
+        if (reader == null) return
+        val previous = options
+        options = SyncOptions.read(prefs)
+        val leftSample = sampledLeft ?: return
+        val rightSample = sampledRight ?: return
+        if (options.saturation != previous.saturation) {
+            left = boost(leftSample)
+            right = boost(rightSample)
+        }
+        render()
+    }
+
+    private fun render() {
+        val (leftColor, rightColor) = when {
+            options.sameColor -> {
+                val average = Color.rgb(
+                    (Color.red(left) + Color.red(right)) / 2,
+                    (Color.green(left) + Color.green(right)) / 2,
+                    (Color.blue(left) + Color.blue(right)) / 2,
+                )
+                average to average
+            }
+            options.swap -> right to left
+            else -> left to right
+        }
+        val leftOutput = scale(leftColor, level * options.leftBrightness)
+        val rightOutput = scale(rightColor, level * options.rightBrightness)
+        if (leftOutput != lastLeft) {
+            setColor(LEFT, leftOutput)
+            lastLeft = leftOutput
+        }
+        if (rightOutput != lastRight) {
+            setColor(RIGHT, rightOutput)
+            lastRight = rightOutput
+        }
+    }
+
+    private fun scale(color: Int, brightness: Float): Int = Color.rgb(
+        (Color.red(color) * brightness).toInt(),
+        (Color.green(color) * brightness).toInt(),
+        (Color.blue(color) * brightness).toInt(),
+    )
+
+    /** The LED driver takes "mode-R:G:B" (mode 1 = static). */
     private fun setColor(side: String, color: Int) {
-        val r = (Color.red(color) * level).toInt()
-        val g = (Color.green(color) * level).toInt()
-        val b = (Color.blue(color) * level).toInt()
+        val r = Color.red(color)
+        val g = Color.green(color)
+        val b = Color.blue(color)
         write(side, "brightness", "1-$r:$g:$b")
         // AYN Thor has two LED zones per stick.
         if (thor) write(side, "brightness", "2-$r:$g:$b")
@@ -180,11 +245,11 @@ class SyncService : Service() {
         }
     }
 
-    /** LEDs look dull with true colours: double the saturation and lift the brightness (sqrt curve). */
-    private fun boost(r: Long, g: Long, b: Long): Int {
+    /** Apply the chosen saturation and lift the brightness for the LEDs. */
+    private fun boost(color: Int): Int {
         val hsv = FloatArray(3)
-        Color.RGBToHSV(r.toInt(), g.toInt(), b.toInt(), hsv)
-        hsv[1] = (hsv[1] * 2f).coerceAtMost(1f)
+        Color.colorToHSV(color, hsv)
+        hsv[1] = (hsv[1] * options.saturation).coerceAtMost(1f)
         hsv[2] = Math.sqrt(hsv[2].toDouble()).toFloat()
         return Color.HSVToColor(hsv)
     }
@@ -216,14 +281,17 @@ class SyncService : Service() {
         listOf(LEFT, RIGHT).forEachIndexed { i, side ->
             val c = runCatching { Color.parseColor(colors[i]) }.getOrNull() ?: return@forEachIndexed
             write(side, "enable", on.getOrElse(i) { "1" })
-            setColor(side, c)
+            setColor(side, scale(c, level))
         }
     }
 
+    @Synchronized
     override fun onDestroy() {
         if (running) {
+            optionsListener?.let(prefs::unregisterOnSharedPreferenceChangeListener)
             display?.release()
             reader?.close()
+            reader = null
             projection?.stop()
             thread?.quit()
             restore()
@@ -235,7 +303,6 @@ class SyncService : Service() {
     companion object {
         const val EXTRA_CODE = "code"
         const val EXTRA_DATA = "data"
-        const val EXTRA_SWAP = "swap"
         const val KEY_COLORS = "joystick_led_light_picker_color"
         const val KEY_ENABLED = "joystick_light_enabled"
         const val KEY_LEVEL = "led_light_brightness_percent"
